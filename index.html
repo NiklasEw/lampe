@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lampen</title>
+<style>
+ body{font:17px system-ui,sans-serif;background:#111;color:#eee;max-width:420px;margin:0 auto;padding:20px}
+ button,input,select{font:inherit;width:100%;box-sizing:border-box;margin:6px 0}
+ button,select,input[type=text]{padding:13px;border-radius:10px;border:1px solid #555;background:#222;color:#eee}
+ input[type=color]{height:90px;border:0;background:none}
+ .zwei{display:flex;gap:10px}
+ label{display:block;margin-top:16px}
+ #status{color:#fc6;min-height:3em}
+ [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Lampen</h1>
+<button id="verbinden">Lampe hinzufügen</button>
+<p id="status"></p>
+<div id="wahl" hidden>
+ <label>Kanal (falls nichts passiert, den nächsten wählen)<select id="kanal"></select></label>
+</div>
+<div id="steuerung" hidden>
+ <div class="zwei"><button id="an">An</button><button id="aus">Aus</button></div>
+ <label>Farbe<input type="color" id="farbe" value="#ff6400"></label>
+ <label>Helligkeit<input type="range" id="hell" min="1" max="100" value="100"></label>
+ <label>Weißes Licht<input type="range" id="weiss" min="1" max="255" value="200"></label>
+</div>
+<details><summary>Lampe wird nicht erkannt?</summary>
+ <label>Service-UUID aus nRF Connect<input type="text" id="uuid" placeholder="z. B. FFF0 oder die lange UUID" autocapitalize="off"></label>
+</details>
+<script>
+const $ = id => document.getElementById(id);
+const melde = t => $('status').textContent = t;
+const merke = (k, v) => { try { localStorage.setItem(k, v) } catch {} };
+const lies = k => { try { return localStorage.getItem(k) } catch { return null } };
+
+// Häufige Dienste billiger BLE-Lampen. Der Browser gibt nur hier genannte frei.
+const KURZ = [0xfff0,0xffe0,0xffe5,0xffb0,0xffa0,0xff00,0xff10,0xffc0,0xffd0,0xfee0,0xfee7,0xfff3,0xae00,0xa000,0xcc02];
+
+const lampen = [];
+let modus = 'farbe', wartend = null, sendet = false;
+$('uuid').value = lies('uuid') || '';
+
+function eigeneUuid() {
+  const t = $('uuid').value.trim().toLowerCase();
+  if (!t) return [];
+  const kurz = t.replace(/^0x/, '');
+  return [/^[0-9a-f]{4}$/.test(kurz) ? parseInt(kurz, 16) : t];
+}
+
+// Grün, Kopf 01 00, Blau, Rot, Weiß; je Kanal [an, Helligkeit]
+function nachricht(r, g, b, w) {
+  const k = x => [x ? 1 : 0, x];
+  return new Uint8Array([...k(g), 1, 0, ...k(b), ...k(r), ...k(w)]);
+}
+
+async function suche(lampe) {
+  const server = await lampe.geraet.gatt.connect();
+  const gefunden = [];
+  for (const s of await server.getPrimaryServices())
+    for (const c of await s.getCharacteristics())
+      if (c.properties.write || c.properties.writeWithoutResponse) gefunden.push(c);
+  lampe.kanaele = gefunden;
+}
+
+function status(zusatz = '') {
+  const da = lampen.filter(l => l.geraet.gatt.connected).length;
+  melde(da + ' von ' + lampen.length + ' Lampen verbunden. ' + zusatz);
+}
+
+$('verbinden').onclick = async () => {
+  if (!navigator.bluetooth) return melde('Dieser Browser kann kein Bluetooth. Android: Chrome. iPhone: die App „Bluefy“.');
+  try {
+    const dienste = [...KURZ, ...eigeneUuid()];
+    merke('uuid', $('uuid').value.trim());
+    const geraet = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: dienste });
+    const lampe = lampen.find(l => l.geraet.id === geraet.id) || { geraet, kanaele: [] };
+    geraet.ongattserverdisconnected = () => status('Beim nächsten Befehl verbinde ich neu.');
+    melde('Verbinde …');
+    await suche(lampe);
+    if (!lampe.kanaele.length) return melde('Verbunden, aber kein passender Dienst. Trage unten die Service-UUID ein und füge die Lampe neu hinzu.');
+    if (!lampen.includes(lampe)) lampen.push(lampe);
+    if (!$('kanal').length) {
+      $('kanal').replaceChildren(...lampe.kanaele.map(c => new Option(c.uuid)));
+      const alt = lies('kanal');
+      if (lampe.kanaele.some(c => c.uuid === alt)) $('kanal').value = alt;
+      $('wahl').hidden = lampe.kanaele.length === 1;
+    }
+    $('steuerung').hidden = false;
+    status();
+  } catch (e) { melde(e.message) }
+};
+
+async function schreibe(lampe, daten) {
+  if (!lampe.geraet.gatt.connected) await suche(lampe);
+  const c = lampe.kanaele.find(c => c.uuid === $('kanal').value);
+  if (!c) throw new Error('Kanal fehlt bei einer Lampe.');
+  if (c.properties.write) await c.writeValueWithResponse(daten);
+  else await c.writeValueWithoutResponse(daten);
+}
+
+// Immer nur ein Durchgang; beim Schieben zählt der neueste Wert
+async function sende(daten) {
+  wartend = daten;
+  if (sendet) return;
+  sendet = true;
+  while (wartend) {
+    const d = wartend; wartend = null;
+    // alle gleichzeitig; eine ausgefallene Lampe bremst die anderen nicht ab
+    const ergebnisse = await Promise.allSettled(lampen.map(l => schreibe(l, d)));
+    const fehler = ergebnisse.find(e => e.status === 'rejected');
+    status(fehler ? fehler.reason.message : '');
+    merke('kanal', $('kanal').value);
+  }
+  sendet = false;
+}
+
+function zeige() {
+  if (modus === 'weiss') return sende(nachricht(0, 0, 0, +$('weiss').value));
+  const h = $('hell').value / 100;
+  const [r, g, b] = [1, 3, 5].map(i => Math.round(parseInt($('farbe').value.substr(i, 2), 16) * h));
+  sende(nachricht(r, g, b, 0));
+}
+$('farbe').oninput = $('hell').oninput = () => { modus = 'farbe'; zeige() };
+$('weiss').oninput = () => { modus = 'weiss'; zeige() };
+$('an').onclick = zeige;
+$('aus').onclick = () => sende(nachricht(0, 0, 0, 0));
+</script>
+</body>
+</html>
