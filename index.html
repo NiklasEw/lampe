@@ -21,7 +21,8 @@
 <p id="status"></p>
 <div id="steuerung" hidden>
  <div class="zwei"><button id="an">An</button><button id="aus">Aus</button></div>
- <label>Farbe<input type="color" id="farbe" value="#ff6400"></label>
+ <label>Farbe<input type="color" id="farbe" value="#ff6400" list="farben">
+ <datalist id="farben"><option value="#ff0000"></option><option value="#00ffff"></option><option value="#0000ff"></option><option value="#00ff00"></option><option value="#ff00ff"></option><option value="#ffff00"></option><option value="#ff6400"></option><option value="#ffffff"></option></datalist></label>
  <label>Helligkeit<input type="range" id="hell" min="1" max="100" value="100"></label>
  <label>Weißes Licht<input type="range" id="weiss" min="1" max="255" value="200"></label>
 </div>
