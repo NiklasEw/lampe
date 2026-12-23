@@ -17,11 +17,8 @@
 </head>
 <body>
 <h1>Lampen</h1>
-<button id="verbinden">Lampe hinzufügen</button>
+<button id="verbinden">Alle Lampen verbinden</button>
 <p id="status"></p>
-<div id="wahl" hidden>
- <label>Kanal (falls nichts passiert, den nächsten wählen)<select id="kanal"></select></label>
-</div>
 <div id="steuerung" hidden>
  <div class="zwei"><button id="an">An</button><button id="aus">Aus</button></div>
  <label>Farbe<input type="color" id="farbe" value="#ff6400"></label>
@@ -38,8 +35,9 @@ const merke = (k, v) => { try { localStorage.setItem(k, v) } catch {} };
 const lies = k => { try { return localStorage.getItem(k) } catch { return null } };
 
 // Häufige Dienste billiger BLE-Lampen. Der Browser gibt nur hier genannte frei.
-const KURZ = [0xfff0,0xffe0,0xffe5,0xffb0,0xffa0,0xff00,0xff10,0xffc0,0xffd0,0xfee0,0xfee7,0xfff3,0xae00,0xa000,0xcc02];
+const KURZ = [0xfff0,0xffe0,0xffe5,0xffb0,0xffa0,0xee00,0xee01,0xee02,0xee04,0xee05,0xeee0,0xff00,0xff10,0xffc0,0xffd0,0xfee0,0xfee7,0xfff3,0xae00,0xa000,0xcc02];
 
+const ANZAHL = 3;
 const lampen = [];
 let modus = 'farbe', wartend = null, sendet = false;
 $('uuid').value = lies('uuid') || '';
@@ -59,45 +57,72 @@ function nachricht(r, g, b, w) {
 
 async function suche(lampe) {
   const server = await lampe.geraet.gatt.connect();
-  const gefunden = [];
   for (const s of await server.getPrimaryServices())
     for (const c of await s.getCharacteristics())
-      if (c.properties.write || c.properties.writeWithoutResponse) gefunden.push(c);
-  lampe.kanaele = gefunden;
+      if (c.uuid.slice(4, 8) === 'ee03') return lampe.kanal = c;
+  throw new Error('Farbkanal ee03 nicht gefunden. Trage unten die Service-UUID ein, die in nRF Connect über ee03 steht.');
+}
+
+// Wartet, bis eine schon erlaubte Lampe wieder funkt (nötig nach Neuladen)
+async function warte(geraet) {
+  if (!geraet.watchAdvertisements) return;
+  const stopp = new AbortController();
+  const da = new Promise(ok => {
+    geraet.addEventListener('advertisementreceived', ok, { once: true });
+    setTimeout(ok, 8000);
+  });
+  await geraet.watchAdvertisements({ signal: stopp.signal });
+  await da;
+  stopp.abort();
+}
+
+async function verbinde(geraet) {
+  const lampe = lampen.find(l => l.geraet.id === geraet.id) || { geraet };
+  geraet.ongattserverdisconnected = () => status('Beim nächsten Befehl verbinde ich neu.');
+  try { await suche(lampe) }
+  catch { await warte(geraet); await suche(lampe) }
+  if (!lampen.includes(lampe)) lampen.push(lampe);
+  $('steuerung').hidden = false;
+  status();
+}
+
+// Schon einmal erlaubte Lampen ohne Auswahlfenster verbinden
+async function bekannte() {
+  if (!navigator.bluetooth?.getDevices) return 0;
+  const offen = (await navigator.bluetooth.getDevices())
+    .filter(g => !lampen.some(l => l.geraet.id === g.id && g.gatt.connected));
+  if (!offen.length) return 0;
+  melde('Verbinde ' + offen.length + ' bekannte Lampen …');
+  let erfolg = 0;
+  for (const g of offen) {
+    try { await verbinde(g); erfolg++ } catch (e) { status(e.message) }
+  }
+  return erfolg;
 }
 
 function status(zusatz = '') {
   const da = lampen.filter(l => l.geraet.gatt.connected).length;
-  melde(da + ' von ' + lampen.length + ' Lampen verbunden. ' + zusatz);
+  melde(da + ' von ' + ANZAHL + ' Lampen verbunden. ' + zusatz);
+  $('verbinden').textContent = da < ANZAHL ? 'Lampen verbinden (' + da + '/' + ANZAHL + ')' : 'Alle verbunden';
 }
 
 $('verbinden').onclick = async () => {
   if (!navigator.bluetooth) return melde('Dieser Browser kann kein Bluetooth. Android: Chrome. iPhone: die App „Bluefy“.');
   try {
+    if (await bekannte()) return;
     const dienste = [...KURZ, ...eigeneUuid()];
     merke('uuid', $('uuid').value.trim());
-    const geraet = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: dienste });
-    const lampe = lampen.find(l => l.geraet.id === geraet.id) || { geraet, kanaele: [] };
-    geraet.ongattserverdisconnected = () => status('Beim nächsten Befehl verbinde ich neu.');
+    const geraet = await navigator.bluetooth.requestDevice({
+      filters: ['LED', 'Led', 'led'].map(namePrefix => ({ namePrefix })), optionalServices: dienste });
     melde('Verbinde …');
-    await suche(lampe);
-    if (!lampe.kanaele.length) return melde('Verbunden, aber kein passender Dienst. Trage unten die Service-UUID ein und füge die Lampe neu hinzu.');
-    if (!lampen.includes(lampe)) lampen.push(lampe);
-    if (!$('kanal').length) {
-      $('kanal').replaceChildren(...lampe.kanaele.map(c => new Option(c.uuid)));
-      const alt = lies('kanal');
-      if (lampe.kanaele.some(c => c.uuid === alt)) $('kanal').value = alt;
-      $('wahl').hidden = lampe.kanaele.length === 1;
-    }
-    $('steuerung').hidden = false;
-    status();
+    await verbinde(geraet);
   } catch (e) { melde(e.message) }
 };
+bekannte().catch(e => melde(e.message));
 
 async function schreibe(lampe, daten) {
   if (!lampe.geraet.gatt.connected) await suche(lampe);
-  const c = lampe.kanaele.find(c => c.uuid === $('kanal').value);
-  if (!c) throw new Error('Kanal fehlt bei einer Lampe.');
+  const c = lampe.kanal;
   if (c.properties.write) await c.writeValueWithResponse(daten);
   else await c.writeValueWithoutResponse(daten);
 }
@@ -113,7 +138,6 @@ async function sende(daten) {
     const ergebnisse = await Promise.allSettled(lampen.map(l => schreibe(l, d)));
     const fehler = ergebnisse.find(e => e.status === 'rejected');
     status(fehler ? fehler.reason.message : '');
-    merke('kanal', $('kanal').value);
   }
   sendet = false;
 }
